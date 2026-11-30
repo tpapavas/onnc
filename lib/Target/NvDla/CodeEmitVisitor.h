@@ -23,6 +23,7 @@
 #include <functional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #ifndef PP_NVDLA_OP_LIST
@@ -176,6 +177,11 @@ private:
   // ONNX tensor name -> per-tensor INT8 activation scale SF. Populated by
   // loadCalibrationTable from calib.json (empty when not INT8 / no table).
   std::unordered_map<std::string, float> m_ActivationScales;
+
+  // Relu ops already applied inside an EMU Conv (emu_conv_op_desc::has_relu).
+  // Filled by visitImplCPU(Conv); visit(Relu) skips them. Decided at emit time
+  // because only then is the Conv's engine (DLA/EMU) known.
+  std::unordered_set<const Relu*> m_FusedRelus;
 };
 
 } // namespace nvdla

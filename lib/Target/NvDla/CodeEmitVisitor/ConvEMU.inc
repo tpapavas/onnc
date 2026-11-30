@@ -16,6 +16,28 @@ PP_DEFINE_VISIT_CPU(Conv, pOp)
   const Tensor::Dimension input_B_size = (pOp.hasBias() ? input_B_t->dimension(0) : 1);
 
   const Tensor* output_Y_t       = pOp.getOutput(0);
+
+  // Fuse a trailing Relu into this EMU conv (has_relu). Decided here, at emit
+  // time, because only now is it known that this Conv went to EMU, so dla_only
+  // and the DLA convs of ping_pong keep their separate Relu op untouched.
+  // The conv then writes the Relu's OUTPUT tensor: its buffer (so Relu consumers
+  // read it unchanged) and, in INT8, its scale SF_reluOut -- ReLU commutes with
+  // a positive rescale, so requantizing straight to SF_reluOut and applying
+  // max(0,q) in the emulator replaces the Relu's own requant.
+  bool hasRelu = false;
+  {
+    auto& uses = const_cast<Tensor*>(output_Y_t)->getUses();
+    if (uses.size() == 1) {
+      if (const Relu* const relu = dynamic_cast<const Relu*>(uses[0].getUser())) {
+        outs() << "[NvDla] fuse relu " << relu->getOutput(0)->getName() << " into EMU conv "
+               << output_Y_t->getName() << "\n";
+        output_Y_t = relu->getOutput(0);
+        m_FusedRelus.insert(relu);
+        hasRelu = true;
+      }
+    }
+  }
+
   int32_t       output_Y_ndim    = output_Y_t->getNumOfDimensions();
   int32_t       output_Y_dims[4] = {1, 1, 1, 1};
   for (int i = 0; i < output_Y_ndim; ++i)
@@ -304,9 +326,7 @@ PP_DEFINE_VISIT_CPU(Conv, pOp)
       conv_desc->out_cvt_enable     = 1;
       conv_desc->pad_val            = 0;
 
-      conv_desc->has_relu           = pOp.hasRelu() ? 1 : 0;
-      // conv_desc->relu_op_cvt_scale  = pOp.hasRelu() && int8Requant  ? (int16_t) pOp.getReluScale().value() : 0;
-      // conv_desc->relu_op_cvt_truncate = pOp.hasRelu() && int8Requant ? (int16_t) pOp.getReluTruncate().value() : 0;
+      conv_desc->has_relu           = hasRelu ? 1 : 0;
 
       NvU16 emuFormat = EMU_FORMAT_FF16;
       if (DLA_PRECISION == PRECISION_INT8)

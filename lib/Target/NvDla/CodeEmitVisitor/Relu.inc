@@ -1,5 +1,12 @@
 PP_DEFINE_VISIT(Relu, pOp)
 {
+  // Already applied inside the producing EMU Conv (see ConvEMU.inc). Checked
+  // before getAndSetOpEngine; SDP queries never change the ping_pong state anyway.
+  if (m_FusedRelus.count(&pOp) != 0) {
+    outs() << "[MAPPING] relu " << pOp.getOutput(0)->getName() << " fused into EMU conv\n";
+    return;
+  }
+
   NvDlaBackendMeta::OpEngineMapper::Category engine_category =
       m_pMeta.m_OpEngineMapper.getAndSetOpEngine(m_pMeta.m_OpEngineMapper,
                                                  NvDlaBackendMeta::OpEngineMapper::NvDlaOpType::sdp);
