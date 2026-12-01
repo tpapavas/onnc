@@ -200,63 +200,17 @@ PP_DEFINE_VISIT_CPU(Conv, pOp)
     int output_height = output_Y_dims[2];
     assert(output_height == ((input_height + pad_top + pad_bottom - kernel_height) / stride_y + 1));
 
-    unsigned min_data_banks_needed = 0;
-    bool     is_weight_reuse       = false;
-    std::tie(min_data_banks_needed, is_weight_reuse) =
-      tryAllocateDataAndWeightsIntoCBuf(fcube_group, winfo, dilations[0]);
-
-    int affordable_conv_height = (CBUF_BANK_DEPTH * (CBUF_BANK_NUM - winfo.banks)) / fcube_group.eps;
-    // int affordable_conv_height = 256;
-
-    int data_banks_of_first_split_layer = -1;
-    int input_h_idx         = -pad_top; // the starting H where the input data of each split convolution comes from.
-    int output_h_idx        = 0;        // the starting H where the output data of each split convolution goes to.
-    int is_first_split      = true;
-    int is_last_split       = false;
-    int unused_input_height = (input_height + pad_top) - (kernel_height + stride_y * (output_height - 1));
-    if (unused_input_height < 0)
-      unused_input_height = 0;
-
-    do { // for each split convolution
-      is_last_split = (input_height - unused_input_height - std::max(input_h_idx, 0)) <= affordable_conv_height;
-
-      int input_split_height;
-      int output_split_height;
-      if (is_first_split && is_last_split) { // No split
-        output_split_height = output_height;
-        input_split_height  = input_height;
-      } else if (is_last_split) {
-        input_split_height  = input_height - unused_input_height - std::max(input_h_idx, 0);
-        output_split_height = output_height - output_h_idx;
-        assert(output_split_height == ((input_split_height + pad_bottom - kernel_height) / stride_y + 1));
-      } else if (is_first_split) {
-        output_split_height = (affordable_conv_height + pad_top - kernel_height) / stride_y + 1;
-        input_split_height  = kernel_height + stride_y * (output_split_height - 1) - pad_top;
-      } else { // Split convolution in middle
-        output_split_height = (affordable_conv_height - kernel_height) / stride_y + 1;
-        input_split_height  = kernel_height + stride_y * (output_split_height - 1);
-      }
-
-      int split_pad_top    = (is_first_split) ? pad_top : 0;
-      int split_pad_bottom = (is_last_split) ? pad_bottom : 0;
-
+    // No CBUF split for EMU conv: the emulator runs on the CPU over whole
+    // tensors, so the DLA CBUF height limit (and its allocator, which can
+    // fatal on kUnfeasible) does not apply. Splitting was also unsound here,
+    // because issueEmuAddr() has no H offset -- every split would read/write
+    // row 0. The emulator ignores data_bank/weight_bank/reuse/release.
+    {
       NvDlaCubeInfo finfo(*this, NVDLA_CUBE_FEATURE, input_X_dims[0],
-                          numWeightFrontPaddingChannels + numInputChannelsPerGroup, input_split_height,
+                          numWeightFrontPaddingChannels + numInputChannelsPerGroup, input_height,
                           input_X_dims[3], pads[1], pads[3]);
 
-      if (is_first_split) {
-        data_banks_of_first_split_layer = finfo.banks;
-      } else {                 // The rest split layers
-        if (is_weight_reuse) { // All weights are buffered in the CBUF, so weights are reused among split layers.
-          if (!(finfo.banks <= data_banks_of_first_split_layer)) {
-            fatal(nvdla_unexpected_num_of_banks) << PP_STRINGIFY(finfo.banks) << finfo.banks;
-          }
-          // All split layers must have the same data_bank setting.
-          finfo.banks = data_banks_of_first_split_layer;
-        }
-      }
-
-      NvDlaCubeInfo oinfo(*this, NVDLA_CUBE_FEATURE, output_Y_dims[0], numOutputChannelsPerGroup, output_split_height,
+      NvDlaCubeInfo oinfo(*this, NVDLA_CUBE_FEATURE, output_Y_dims[0], numOutputChannelsPerGroup, output_height,
                           output_Y_dims[3]);
 
       // NvDlaDlaOperation* const conv_op = new NvDlaDlaOperation();
@@ -272,9 +226,9 @@ PP_DEFINE_VISIT_CPU(Conv, pOp)
 
       conv_desc->conv_mode               = CONV_MODE_DIRECT;
       conv_desc->data_reuse              = 0;
-      conv_desc->weight_reuse            = (is_weight_reuse && !is_first_split) ? 1 : 0;
+      conv_desc->weight_reuse            = 0;
       conv_desc->skip_data_rls           = 0;
-      conv_desc->skip_weight_rls         = (is_weight_reuse && !is_last_split) ? 1 : 0;
+      conv_desc->skip_weight_rls         = 0;
       conv_desc->entry_per_slice         = finfo.eps;
       conv_desc->data_format = FORMAT_FEATURE;
       conv_desc->pixel_mapping = 0;
@@ -286,7 +240,7 @@ PP_DEFINE_VISIT_CPU(Conv, pOp)
       conv_desc->batch_stride   = 0;
       conv_desc->post_extension = 0;
       conv_desc->pixel_override = 0;
-      conv_desc->release = input_split_height;
+      conv_desc->release = input_height;
       conv_desc->input_width_csc    = finfo.dim_w;
       conv_desc->input_height_csc   = finfo.dim_h;
       conv_desc->input_channel_csc  = finfo.dim_c;
@@ -294,7 +248,7 @@ PP_DEFINE_VISIT_CPU(Conv, pOp)
       conv_desc->kernel_width_csc   = winfo.dim_w;
       conv_desc->kernel_height_csc  = winfo.dim_h;
       conv_desc->input_width_cmac   = output_Y_dims[3];
-      conv_desc->input_height_cmac  = output_split_height;
+      conv_desc->input_height_cmac  = output_height;
       conv_desc->bytes_per_kernel   = winfo.dim_c * winfo.dim_h * winfo.dim_w * ELEMENT_SIZE;
       conv_desc->mean_ry            = 0;
       conv_desc->mean_gu            = 0;
@@ -305,8 +259,8 @@ PP_DEFINE_VISIT_CPU(Conv, pOp)
       conv_desc->conv_stride_y      = strides[0];
       conv_desc->pad_x_left         = pad_left;
       conv_desc->pad_x_right        = pad_right;
-      conv_desc->pad_y_top          = split_pad_top;
-      conv_desc->pad_y_bottom       = split_pad_bottom;
+      conv_desc->pad_y_top          = pad_top;
+      conv_desc->pad_y_bottom       = pad_bottom;
       conv_desc->dilation_x         = dilations[1];
       conv_desc->dilation_y         = dilations[0];
       conv_desc->pra_truncate       = 0;
@@ -611,11 +565,6 @@ PP_DEFINE_VISIT_CPU(Conv, pOp)
       // NvDlaDlaOperation* prev_op = (is_first_split) ? m_pMeta.m_pPrevOp : NULL;
       // issueDlaOp(conv_op, add_op, prev_op);
       issueEmuOp(conv_op);
-
-      output_h_idx = output_h_idx + output_split_height;
-      input_h_idx  = stride_y * output_h_idx - pad_top;
-
-      is_first_split = false;
-    } while (!is_last_split);
+    }
   }
 }
